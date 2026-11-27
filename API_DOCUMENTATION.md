@@ -450,7 +450,20 @@ Proxy a GET request to an arbitrary URL, so the `extras` overlay can read endpoi
 
 ## TTS Configuration
 
-The relay is configured with environment variables on the **backend**. Do not put these in `frontend/settings.json` — that file is served to the browser as a static asset.
+Backend settings come from `backend/config.json`, or from environment variables, which override it. Do not put them in `frontend/settings.json` — that file is served to the browser as a static asset. `backend/config.json` is never served, and is gitignored.
+
+Copy `backend/config.example.json` to `backend/config.json` and fill it in:
+
+```json
+{
+    "TTS_BASE_URL": "http://localhost:8880",
+    "TTS_API_STYLE": "openai",
+    "TTS_VOICE": "af_sky",
+    "TTS_MODEL": "kokoro"
+}
+```
+
+An empty environment variable counts as unset, so a blank docker-compose pass-through will not mask a value in the file. On startup the backend logs where each setting resolved from, for example `[config] TTS_BASE_URL=config.json, TTS_VOICE=env, ...` — names only, never values.
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |

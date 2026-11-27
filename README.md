@@ -233,7 +233,18 @@ Example of <code>parameter_wrapper.json</code>
 
 The backend can relay text to a TTS server and play the result on the model in one call (<code>POST /api/speak</code>), so the caller never has to handle audio bytes. It speaks both the OpenAI style (<code>/v1/audio/speech</code>, used by most local servers such as Kokoro-FastAPI and openedai-speech) and the ElevenLabs style (<code>/v1/text-to-speech/{voice_id}</code>).
 
-Configure it with environment variables on the backend. **Do not put these in <code>frontend/settings.json</code>** — that file is served to the browser.
+Configure it in <code>backend/config.json</code> (copy <code>backend/config.example.json</code>), or with environment variables, which take precedence. **Do not put these in <code>frontend/settings.json</code>** — that file is served to the browser. <code>backend/config.json</code> is gitignored and never served.
+
+<pre>
+{
+    "TTS_BASE_URL": "http://localhost:8880",
+    "TTS_API_STYLE": "openai",
+    "TTS_VOICE": "af_sky",
+    "TTS_MODEL": "kokoro"
+}
+</pre>
+
+The same settings as environment variables:
 
 <pre>
 export TTS_BASE_URL="http://localhost:8880"   # required to enable /api/speak

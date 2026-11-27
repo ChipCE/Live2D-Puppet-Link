@@ -20,6 +20,10 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    print("[config] " + ", ".join(f"{k}={v}" for k, v in sorted(SETTING_SOURCES.items())), flush=True)
+    if not TTS_BASE_URL:
+        print("[config] TTS_BASE_URL is unset; POST /api/speak will return 503", flush=True)
+
     # Sweep stale generated audio once at startup, then periodically.
     cleanup_uploads()
     task = asyncio.create_task(upload_cleanup_loop())
@@ -75,9 +79,47 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 AUDIO_FORMAT_ALLOWLIST = {"mp3", "wav", "ogg"}
 
+# Backend-only settings. These live in backend/config.json or the environment,
+# never in frontend/settings.json, which is served to the browser as a static file.
+CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.json")
+
+
+def read_backend_config() -> Dict[str, Any]:
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        raise RuntimeError(f"Failed to read backend/config.json: {e}")
+
+
+BACKEND_CONFIG = read_backend_config()
+SETTING_SOURCES: Dict[str, str] = {}
+
+
+def setting(key: str, default: str = "") -> str:
+    """Resolve a backend setting: environment first, then config.json, then the default.
+
+    An empty environment variable counts as unset, so an unfilled docker-compose
+    pass-through does not mask a value set in config.json.
+    """
+    env_value = os.environ.get(key, "")
+    if env_value != "":
+        SETTING_SOURCES[key] = "env"
+        return env_value
+
+    if BACKEND_CONFIG.get(key) not in (None, ""):
+        SETTING_SOURCES[key] = "config.json"
+        return str(BACKEND_CONFIG[key])
+
+    SETTING_SOURCES[key] = "default"
+    return default
+
+
 # Retention for server-generated audio. 0 disables the sweep entirely.
-UPLOAD_RETENTION_HOURS = float(os.environ.get("UPLOAD_RETENTION_HOURS", "24"))
-UPLOAD_CLEANUP_INTERVAL = float(os.environ.get("UPLOAD_CLEANUP_INTERVAL", "3600"))
+UPLOAD_RETENTION_HOURS = float(setting("UPLOAD_RETENTION_HOURS", "24"))
+UPLOAD_CLEANUP_INTERVAL = float(setting("UPLOAD_CLEANUP_INTERVAL", "3600"))
 
 # Matches only filenames this server generates ({uuid4().hex}.{ext}), so files
 # placed in uploads/ by hand (test.mp3, fixtures) are never swept.
@@ -117,36 +159,70 @@ async def upload_cleanup_loop():
         await asyncio.sleep(UPLOAD_CLEANUP_INTERVAL)
         cleanup_uploads()
 
-# TTS relay configuration (backend-only; never put these in frontend/settings.json,
-# which is served to the browser as a static file).
-TTS_BASE_URL = os.environ.get("TTS_BASE_URL", "").rstrip("/")
-TTS_API_STYLE = os.environ.get("TTS_API_STYLE", "openai").lower()
-TTS_API_KEY = os.environ.get("TTS_API_KEY", "")
-TTS_VOICE = os.environ.get("TTS_VOICE", "")
-TTS_MODEL = os.environ.get("TTS_MODEL", "")
-TTS_FORMAT = os.environ.get("TTS_FORMAT", "mp3").lower()
-TTS_TIMEOUT = float(os.environ.get("TTS_TIMEOUT", "60"))
+# TTS relay configuration.
+TTS_BASE_URL = setting("TTS_BASE_URL").rstrip("/")
+TTS_API_STYLE = setting("TTS_API_STYLE", "openai").lower()
+TTS_API_KEY = setting("TTS_API_KEY")
+TTS_VOICE = setting("TTS_VOICE")
+TTS_MODEL = setting("TTS_MODEL")
+TTS_FORMAT = setting("TTS_FORMAT", "mp3").lower()
+TTS_TIMEOUT = float(setting("TTS_TIMEOUT", "60"))
 
 
-def load_scenes() -> Dict[str, Any]:
-    """Load the scene definitions referenced by frontend/settings.json."""
-    settings_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "settings.json")
+FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "..", "frontend")
+
+
+def resolve_frontend_path(settings_key: str, fallback: str) -> str:
+    """Resolve a frontend-relative path declared in frontend/settings.json."""
+    settings_path = os.path.join(FRONTEND_DIR, "settings.json")
     try:
         with open(settings_path, "r", encoding="utf-8") as f:
             settings = json.load(f)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to read settings.json: {e}")
 
-    scenes_rel = settings.get("scenes_path", "scenes.json")
-    scenes_path = os.path.join(os.path.dirname(__file__), "..", "frontend", scenes_rel)
+    return os.path.join(FRONTEND_DIR, settings.get(settings_key, fallback))
 
+
+def read_json_file(path: str, label: str, missing_ok: bool = True) -> Dict[str, Any]:
+    """Read a JSON definition file. When missing_ok, an absent file reads as empty."""
     try:
-        with open(scenes_path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
-        return {}
+        if missing_ok:
+            return {}
+        raise HTTPException(status_code=500, detail=f"Failed to read {label}: file not found")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read scenes.json: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to read {label}: {e}")
+
+
+def write_json_file(path: str, data: Dict[str, Any], label: str) -> None:
+    """Write a JSON definition file in the format the web UI expects."""
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+            f.write("\n")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to write {label}: {e}")
+
+
+def scenes_file() -> str:
+    return resolve_frontend_path("scenes_path", "scenes.json")
+
+
+def profiles_file() -> str:
+    return resolve_frontend_path("profiles_path", "profiles.json")
+
+
+def load_scenes(missing_ok: bool = True) -> Dict[str, Any]:
+    """Load the scene definitions referenced by frontend/settings.json."""
+    return read_json_file(scenes_file(), "scenes.json", missing_ok)
+
+
+def load_profiles(missing_ok: bool = True) -> Dict[str, Any]:
+    """Load the profile definitions referenced by frontend/settings.json."""
+    return read_json_file(profiles_file(), "profiles.json", missing_ok)
 
 # Models
 class Command(BaseModel):
@@ -396,7 +472,7 @@ async def synthesize_speech(text: str, voice: Optional[str], model: Optional[str
     if not TTS_BASE_URL:
         raise HTTPException(
             status_code=503,
-            detail="TTS is not configured. Set the TTS_BASE_URL environment variable."
+            detail="TTS is not configured. Set TTS_BASE_URL in backend/config.json or the environment."
         )
 
     if TTS_FORMAT not in AUDIO_FORMAT_ALLOWLIST:
@@ -556,25 +632,7 @@ class ProfileSave(BaseModel):
 @app.get("/api/profiles")
 async def list_profiles():
     """Return all profiles from profiles.json."""
-    settings_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "settings.json")
-    try:
-        with open(settings_path, "r", encoding="utf-8") as f:
-            settings = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read settings.json: {e}")
-
-    profiles_rel = settings.get("profiles_path", "profiles.json")
-    profiles_path = os.path.join(os.path.dirname(__file__), "..", "frontend", profiles_rel)
-
-    try:
-        with open(profiles_path, "r", encoding="utf-8") as f:
-            profiles = json.load(f)
-    except FileNotFoundError:
-        profiles = {}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read profiles.json: {e}")
-
-    return profiles
+    return load_profiles()
 
 @app.post("/api/profiles")
 async def save_profile(profile: ProfileSave):
@@ -582,25 +640,8 @@ async def save_profile(profile: ProfileSave):
     import re
     if re.search(r'[\s\u3000"\'`/\\<>|:*?]', profile.name):
         raise HTTPException(status_code=400, detail="Profile name contains invalid characters")
-    # Read profiles_path from settings.json
-    settings_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "settings.json")
-    try:
-        with open(settings_path, "r", encoding="utf-8") as f:
-            settings = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read settings.json: {e}")
-
-    profiles_rel = settings.get("profiles_path", "profiles.json")
-    profiles_path = os.path.join(os.path.dirname(__file__), "..", "frontend", profiles_rel)
-
-    # Load existing profiles
-    try:
-        with open(profiles_path, "r", encoding="utf-8") as f:
-            profiles = json.load(f)
-    except FileNotFoundError:
-        profiles = {}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read profiles.json: {e}")
+    profiles_path = profiles_file()
+    profiles = read_json_file(profiles_path, "profiles.json")
 
     # Upsert the profile
     profiles[profile.name] = {
@@ -608,46 +649,22 @@ async def save_profile(profile: ProfileSave):
         "parameters": profile.parameters
     }
 
-    # Write back
-    try:
-        with open(profiles_path, "w", encoding="utf-8") as f:
-            json.dump(profiles, f, indent=4, ensure_ascii=False)
-            f.write("\n")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to write profiles.json: {e}")
+    write_json_file(profiles_path, profiles, "profiles.json")
 
     return {"status": "ok", "name": profile.name}
 
 @app.delete("/api/profiles")
 async def delete_profile(name: str):
     """Delete a profile from profiles.json."""
-    settings_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "settings.json")
-    try:
-        with open(settings_path, "r", encoding="utf-8") as f:
-            settings = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read settings.json: {e}")
-
-    profiles_rel = settings.get("profiles_path", "profiles.json")
-    profiles_path = os.path.join(os.path.dirname(__file__), "..", "frontend", profiles_rel)
-
-    try:
-        with open(profiles_path, "r", encoding="utf-8") as f:
-            profiles = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read profiles.json: {e}")
+    profiles_path = profiles_file()
+    profiles = read_json_file(profiles_path, "profiles.json", missing_ok=False)
 
     if name not in profiles:
         raise HTTPException(status_code=404, detail=f"Profile '{name}' not found")
 
     del profiles[name]
 
-    try:
-        with open(profiles_path, "w", encoding="utf-8") as f:
-            json.dump(profiles, f, indent=4, ensure_ascii=False)
-            f.write("\n")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to write profiles.json: {e}")
+    write_json_file(profiles_path, profiles, "profiles.json")
 
     return {"status": "ok", "name": name}
 
@@ -667,32 +684,12 @@ async def save_scene(scene: SceneSave):
     if re.search(r'[\s\u3000"\'`/\\<>|:*?]', scene.name):
         raise HTTPException(status_code=400, detail="Scene name contains invalid characters")
 
-    settings_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "settings.json")
-    try:
-        with open(settings_path, "r", encoding="utf-8") as f:
-            settings = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read settings.json: {e}")
-
-    scenes_rel = settings.get("scenes_path", "scenes.json")
-    scenes_path = os.path.join(os.path.dirname(__file__), "..", "frontend", scenes_rel)
-
-    try:
-        with open(scenes_path, "r", encoding="utf-8") as f:
-            scenes_data = json.load(f)
-    except FileNotFoundError:
-        scenes_data = {}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read scenes.json: {e}")
+    scenes_path = scenes_file()
+    scenes_data = read_json_file(scenes_path, "scenes.json")
 
     scenes_data[scene.name] = [{"profile": s.profile, "duration": s.duration} for s in scene.steps]
 
-    try:
-        with open(scenes_path, "w", encoding="utf-8") as f:
-            json.dump(scenes_data, f, indent=4, ensure_ascii=False)
-            f.write("\n")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to write scenes.json: {e}")
+    write_json_file(scenes_path, scenes_data, "scenes.json")
 
     return {"status": "ok", "name": scene.name}
 
@@ -700,58 +697,22 @@ async def save_scene(scene: SceneSave):
 @app.delete("/api/scenes")
 async def delete_scene(name: str):
     """Delete a scene from scenes.json."""
-    settings_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "settings.json")
-    try:
-        with open(settings_path, "r", encoding="utf-8") as f:
-            settings = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read settings.json: {e}")
-
-    scenes_rel = settings.get("scenes_path", "scenes.json")
-    scenes_path = os.path.join(os.path.dirname(__file__), "..", "frontend", scenes_rel)
-
-    try:
-        with open(scenes_path, "r", encoding="utf-8") as f:
-            scenes = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read scenes.json: {e}")
+    scenes_path = scenes_file()
+    scenes = read_json_file(scenes_path, "scenes.json", missing_ok=False)
 
     if name not in scenes:
         raise HTTPException(status_code=404, detail=f"Scene '{name}' not found")
 
     del scenes[name]
 
-    try:
-        with open(scenes_path, "w", encoding="utf-8") as f:
-            json.dump(scenes, f, indent=4, ensure_ascii=False)
-            f.write("\n")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to write scenes.json: {e}")
+    write_json_file(scenes_path, scenes, "scenes.json")
 
     return {"status": "ok", "name": name}
 
 @app.get("/api/scenes")
 async def list_scenes():
     """Return all scenes from scenes.json."""
-    settings_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "settings.json")
-    try:
-        with open(settings_path, "r", encoding="utf-8") as f:
-            settings = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read settings.json: {e}")
-
-    scenes_rel = settings.get("scenes_path", "scenes.json")
-    scenes_path = os.path.join(os.path.dirname(__file__), "..", "frontend", scenes_rel)
-
-    try:
-        with open(scenes_path, "r", encoding="utf-8") as f:
-            scenes = json.load(f)
-    except FileNotFoundError:
-        scenes = {}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read scenes.json: {e}")
-
-    return scenes
+    return load_scenes()
 
 # Serve Static Files
 app.mount("/api/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")

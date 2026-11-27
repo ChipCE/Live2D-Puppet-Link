@@ -1,0 +1,14 @@
+{
+    "_comment": "Copy to backend/config.json and fill in. Backend-only: this file is never served to the browser. Environment variables override anything set here.",
+
+    "TTS_BASE_URL": "http://localhost:8880",
+    "TTS_API_STYLE": "openai",
+    "TTS_API_KEY": "",
+    "TTS_VOICE": "af_sky",
+    "TTS_MODEL": "kokoro",
+    "TTS_FORMAT": "mp3",
+    "TTS_TIMEOUT": 60,
+
+    "UPLOAD_RETENTION_HOURS": 24,
+    "UPLOAD_CLEANUP_INTERVAL": 3600
+}

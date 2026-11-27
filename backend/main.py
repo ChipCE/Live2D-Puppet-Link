@@ -13,8 +13,21 @@ from fastapi import File, UploadFile, Query
 import uuid
 import time
 import base64
+import re
+import asyncio
+from contextlib import asynccontextmanager
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Sweep stale generated audio once at startup, then periodically.
+    cleanup_uploads()
+    task = asyncio.create_task(upload_cleanup_loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(lifespan=lifespan)
 
 # CORS configuration
 app.add_middleware(
@@ -59,6 +72,81 @@ def cleanup_sessions(timeout_seconds=300):
 # Ensure uploads directory exists
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+AUDIO_FORMAT_ALLOWLIST = {"mp3", "wav", "ogg"}
+
+# Retention for server-generated audio. 0 disables the sweep entirely.
+UPLOAD_RETENTION_HOURS = float(os.environ.get("UPLOAD_RETENTION_HOURS", "24"))
+UPLOAD_CLEANUP_INTERVAL = float(os.environ.get("UPLOAD_CLEANUP_INTERVAL", "3600"))
+
+# Matches only filenames this server generates ({uuid4().hex}.{ext}), so files
+# placed in uploads/ by hand (test.mp3, fixtures) are never swept.
+GENERATED_UPLOAD_RE = re.compile(r"^[0-9a-f]{32}\.[A-Za-z0-9]+$")
+
+
+def cleanup_uploads() -> int:
+    """Delete generated audio files older than UPLOAD_RETENTION_HOURS. Returns the count removed."""
+    if UPLOAD_RETENTION_HOURS <= 0:
+        return 0
+
+    cutoff = time.time() - UPLOAD_RETENTION_HOURS * 3600
+    removed = 0
+
+    try:
+        names = os.listdir(UPLOAD_DIR)
+    except OSError:
+        return 0
+
+    for name in names:
+        if not GENERATED_UPLOAD_RE.match(name):
+            continue
+        path = os.path.join(UPLOAD_DIR, name)
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                os.remove(path)
+                removed += 1
+        except OSError:
+            # File vanished or is locked; it will be retried on the next sweep.
+            continue
+
+    return removed
+
+
+async def upload_cleanup_loop():
+    while True:
+        await asyncio.sleep(UPLOAD_CLEANUP_INTERVAL)
+        cleanup_uploads()
+
+# TTS relay configuration (backend-only; never put these in frontend/settings.json,
+# which is served to the browser as a static file).
+TTS_BASE_URL = os.environ.get("TTS_BASE_URL", "").rstrip("/")
+TTS_API_STYLE = os.environ.get("TTS_API_STYLE", "openai").lower()
+TTS_API_KEY = os.environ.get("TTS_API_KEY", "")
+TTS_VOICE = os.environ.get("TTS_VOICE", "")
+TTS_MODEL = os.environ.get("TTS_MODEL", "")
+TTS_FORMAT = os.environ.get("TTS_FORMAT", "mp3").lower()
+TTS_TIMEOUT = float(os.environ.get("TTS_TIMEOUT", "60"))
+
+
+def load_scenes() -> Dict[str, Any]:
+    """Load the scene definitions referenced by frontend/settings.json."""
+    settings_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "settings.json")
+    try:
+        with open(settings_path, "r", encoding="utf-8") as f:
+            settings = json.load(f)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to read settings.json: {e}")
+
+    scenes_rel = settings.get("scenes_path", "scenes.json")
+    scenes_path = os.path.join(os.path.dirname(__file__), "..", "frontend", scenes_rel)
+
+    try:
+        with open(scenes_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to read scenes.json: {e}")
 
 # Models
 class Command(BaseModel):
@@ -230,9 +318,8 @@ async def play_scene(request: PlayRequest):
     
     # Process audio_base64 if provided
     if request.audio_base64:
-        format_allowlist = {"mp3", "wav", "ogg"}
         fmt = request.audio_format.lower() if request.audio_format else "mp3"
-        if fmt not in format_allowlist:
+        if fmt not in AUDIO_FORMAT_ALLOWLIST:
             raise HTTPException(status_code=400, detail="Invalid audio_format. Allowed: mp3, wav, ogg")
         
         try:
@@ -266,24 +353,8 @@ async def play_scene(request: PlayRequest):
             sess.queue.clear()
 
     # Validate scene exists
-    settings_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "settings.json")
-    try:
-        with open(settings_path, "r", encoding="utf-8") as f:
-            settings = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read settings.json: {e}")
+    scenes = load_scenes()
 
-    scenes_rel = settings.get("scenes_path", "scenes.json")
-    scenes_path = os.path.join(os.path.dirname(__file__), "..", "frontend", scenes_rel)
-
-    try:
-        with open(scenes_path, "r", encoding="utf-8") as f:
-            scenes = json.load(f)
-    except FileNotFoundError:
-        scenes = {}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read scenes.json: {e}")
-        
     if request.scene not in scenes:
          raise HTTPException(status_code=404, detail=f"Scene '{request.scene}' not found")
 
@@ -302,6 +373,122 @@ async def play_scene(request: PlayRequest):
         sess.queue.append(command)
         
     return {"status": "queued", "targets": len(target_sessions)}
+
+# --- TTS Relay ---
+class SpeakRequest(BaseModel):
+    scene: str
+    text: str
+    voice: Optional[str] = None
+    model: Optional[str] = None
+    loop: Optional[bool] = False
+    msg: Optional[str] = None
+    subtitle: Optional[bool] = True
+    interrupt: Optional[bool] = True
+    client_id: Optional[str] = None # Optional: if None, broadcast
+
+
+async def synthesize_speech(text: str, voice: Optional[str], model: Optional[str]) -> str:
+    """Relay text to the configured TTS server and save the audio to UPLOAD_DIR.
+
+    Supports both the OpenAI style (POST /v1/audio/speech) and the ElevenLabs
+    style (POST /v1/text-to-speech/{voice_id}). Returns the local audio URL.
+    """
+    if not TTS_BASE_URL:
+        raise HTTPException(
+            status_code=503,
+            detail="TTS is not configured. Set the TTS_BASE_URL environment variable."
+        )
+
+    if TTS_FORMAT not in AUDIO_FORMAT_ALLOWLIST:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Invalid TTS_FORMAT '{TTS_FORMAT}'. Allowed: mp3, wav, ogg"
+        )
+
+    voice = voice or TTS_VOICE
+    model = model or TTS_MODEL
+
+    if TTS_API_STYLE == "elevenlabs":
+        if not voice:
+            raise HTTPException(
+                status_code=400,
+                detail="A voice is required for the ElevenLabs style. Pass 'voice' or set TTS_VOICE."
+            )
+        url = f"{TTS_BASE_URL}/v1/text-to-speech/{voice}"
+        headers = {"Accept": f"audio/{'mpeg' if TTS_FORMAT == 'mp3' else TTS_FORMAT}"}
+        if TTS_API_KEY:
+            headers["xi-api-key"] = TTS_API_KEY
+        payload: Dict[str, Any] = {"text": text}
+        if model:
+            payload["model_id"] = model
+    elif TTS_API_STYLE == "openai":
+        url = f"{TTS_BASE_URL}/v1/audio/speech"
+        headers = {}
+        if TTS_API_KEY:
+            headers["Authorization"] = f"Bearer {TTS_API_KEY}"
+        payload = {"input": text, "response_format": TTS_FORMAT}
+        if voice:
+            payload["voice"] = voice
+        if model:
+            payload["model"] = model
+    else:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Invalid TTS_API_STYLE '{TTS_API_STYLE}'. Allowed: openai, elevenlabs"
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=TTS_TIMEOUT) as client:
+            response = await client.post(url, json=payload, headers=headers)
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail=f"TTS server timed out after {TTS_TIMEOUT}s")
+    except httpx.RequestError as e:
+        raise HTTPException(status_code=502, detail=f"Failed to reach TTS server: {e}")
+
+    if response.status_code != 200:
+        detail = response.text[:500]
+        raise HTTPException(
+            status_code=502,
+            detail=f"TTS server returned {response.status_code}: {detail}"
+        )
+
+    if not response.content:
+        raise HTTPException(status_code=502, detail="TTS server returned an empty response")
+
+    unique_filename = f"{uuid.uuid4().hex}.{TTS_FORMAT}"
+    file_path = os.path.join(UPLOAD_DIR, unique_filename)
+    try:
+        with open(file_path, "wb") as f:
+            f.write(response.content)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save synthesized audio: {e}")
+
+    return f"/api/uploads/{unique_filename}"
+
+
+@app.post("/api/speak")
+async def speak(request: SpeakRequest):
+    """Synthesize text via the configured TTS server, then play it with a scene."""
+
+    # Validate the scene before synthesizing so a bad name does not leave an orphan file.
+    scenes = load_scenes()
+    if request.scene not in scenes:
+        raise HTTPException(status_code=404, detail=f"Scene '{request.scene}' not found")
+
+    audio_url = await synthesize_speech(request.text, request.voice, request.model)
+
+    msg = request.msg if request.msg is not None else (request.text if request.subtitle else None)
+
+    result = await play_scene(PlayRequest(
+        scene=request.scene,
+        loop=request.loop,
+        audio_url=audio_url,
+        msg=msg,
+        interrupt=request.interrupt,
+        client_id=request.client_id
+    ))
+
+    return {**result, "audio_url": audio_url}
 
 class PlayScenesRequest(BaseModel):
     scenes: List[str]
@@ -325,25 +512,8 @@ async def play_scenes(request: PlayScenesRequest):
         for sess in target_sessions:
             sess.queue.clear()
     
-    # Load scenes (reusing logic from play_scene)
-    settings_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "settings.json")
-    try:
-        with open(settings_path, "r", encoding="utf-8") as f:
-            settings = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read settings.json: {e}")
+    available_scenes = load_scenes()
 
-    scenes_rel = settings.get("scenes_path", "scenes.json")
-    scenes_path = os.path.join(os.path.dirname(__file__), "..", "frontend", scenes_rel)
-
-    try:
-        with open(scenes_path, "r", encoding="utf-8") as f:
-            available_scenes = json.load(f)
-    except FileNotFoundError:
-        available_scenes = {}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read scenes.json: {e}")
-        
     queued_scenes = []
     first_command = True
     

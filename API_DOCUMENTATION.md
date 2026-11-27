@@ -324,3 +324,170 @@ curl -X POST http://localhost:8000/api/upload \
   -F "file=@/path/to/your/audio.mp3"
 ```
 
+
+---
+
+### 12. `POST /api/speak`
+Synthesize `text` on a configured TTS server, then play the resulting audio with a scene. This is the preferred entry point for an AI agent: the audio bytes travel from the TTS server to the backend and are served from `/api/uploads/`, so they never pass through the caller.
+
+Requires TTS configuration (see **TTS Configuration** below). The scene is validated *before* synthesis, so a bad scene name does not leave an orphaned audio file.
+
+**Request Body:**
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `scene` | `string` | **Yes** | The scene name to play. |
+| `text` | `string` | **Yes** | Text to synthesize. |
+| `voice` | `string` | No | Overrides `TTS_VOICE` for this request. |
+| `model` | `string` | No | Overrides `TTS_MODEL` for this request. |
+| `loop` | `boolean` | No | If `true`, the scene loops indefinitely. Default `false`. |
+| `msg` | `string` | No | Subtitle text. Defaults to `text`. |
+| `subtitle` | `boolean` | No | If `false` and `msg` is omitted, no subtitle is shown. Default `true`. |
+| `interrupt` | `boolean` | No | If `true`, stops current action immediately. Default `true`. |
+| `client_id` | `string` | No | Target specific client. If omitted, broadcasts to all. |
+
+**Response:**
+```json
+{
+  "status": "queued",
+  "targets": 1,
+  "audio_url": "/api/uploads/c412e1194c7d4a5b8c2a342d5009190f.mp3"
+}
+```
+
+**Errors:**
+| Status | Cause |
+| :--- | :--- |
+| `400` | ElevenLabs style selected with no voice configured or supplied. |
+| `404` | Scene not found. |
+| `500` | Invalid `TTS_API_STYLE` or `TTS_FORMAT`, or the audio file could not be written. |
+| `502` | TTS server unreachable, returned a non-200, or returned an empty body. |
+| `503` | TTS is not configured (`TTS_BASE_URL` unset). |
+| `504` | TTS server timed out. |
+
+**Example:**
+```bash
+curl -X POST http://localhost:8000/api/speak \
+  -H "Content-Type: application/json" \
+  -d '{
+    "scene": "scene1",
+    "text": "Hello, I am your avatar."
+  }'
+```
+
+---
+
+### 13. `GET /api/scenes`
+Return every scene defined in the `scenes_path` file referenced by `frontend/settings.json`.
+
+Together with `GET /api/profiles`, this is how an AI agent discovers what it can actually play. Scene names are model-specific — read them from here rather than guessing.
+
+**Response:** a JSON object keyed by scene name. Each value is the ordered list of steps the scene plays.
+```json
+{
+  "scene1": [
+    { "profile": "happy", "duration": 1000 },
+    { "profile": "angry", "duration": 1000 }
+  ]
+}
+```
+Returns `{}` if the scenes file does not exist.
+
+**Example:**
+```bash
+curl http://localhost:8000/api/scenes
+```
+
+---
+
+### 14. `POST /api/scenes`
+Create or overwrite a scene in `scenes.json`. An existing scene with the same `name` is replaced.
+
+**Request Body:**
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `name` | `string` | **Yes** | Scene name. Rejected if it contains whitespace (including U+3000), quotes, backticks, or any of `/ \ < > \| : * ?`. |
+| `steps` | `array` | **Yes** | Ordered steps. Each step is `{ "profile": string, "duration": int }`, where `duration` is in milliseconds. |
+
+**Response:**
+```json
+{ "status": "ok", "name": "scene1" }
+```
+
+**Errors:**
+| Status | Cause |
+| :--- | :--- |
+| `400` | Scene name contains invalid characters. |
+| `500` | `settings.json` could not be read, or `scenes.json` could not be written. |
+
+**Example:**
+```bash
+curl -X POST http://localhost:8000/api/scenes \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "greeting",
+    "steps": [
+      { "profile": "happy", "duration": 1000 },
+      { "profile": "neutral", "duration": 500 }
+    ]
+  }'
+```
+
+---
+
+### 15. `GET /api/extrasProxy?url=<url>`
+Proxy a GET request to an arbitrary URL, so the `extras` overlay can read endpoints that do not send CORS headers. Used by the frontend; an agent has no reason to call it.
+
+**Response:** the upstream JSON, passed through unchanged. If the body does not parse as JSON it is wrapped:
+```json
+{ "_text": "not json", "_status": 200 }
+```
+
+**Errors:** `500` if the upstream request fails.
+
+> **Note:** This fetches any URL the caller supplies, with no allowlist. Keep the backend off untrusted networks, or put an allowlist in front of it.
+
+---
+
+## TTS Configuration
+
+The relay is configured with environment variables on the **backend**. Do not put these in `frontend/settings.json` — that file is served to the browser as a static asset.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `TTS_BASE_URL` | *(empty)* | Base URL of the TTS server, e.g. `http://localhost:8880`. `/api/speak` returns `503` while this is unset. |
+| `TTS_API_STYLE` | `openai` | `openai` or `elevenlabs`. Selects the request shape. |
+| `TTS_API_KEY` | *(empty)* | Sent as `Authorization: Bearer <key>` (openai) or `xi-api-key: <key>` (elevenlabs). Omitted entirely when empty, which suits most local servers. |
+| `TTS_VOICE` | *(empty)* | Default voice. Sent as `voice` (openai) or used as the `{voice_id}` path segment (elevenlabs, where it is required). |
+| `TTS_MODEL` | *(empty)* | Default model. Sent as `model` (openai) or `model_id` (elevenlabs). |
+| `TTS_FORMAT` | `mp3` | `mp3`, `wav`, or `ogg`. Sets the saved file extension and the requested format. |
+| `TTS_TIMEOUT` | `60` | Request timeout in seconds. |
+
+## Upload Retention
+
+Audio written to `backend/uploads/` by `/api/speak`, `/api/upload` and `audio_base64` accumulates. A sweep runs at startup and then on an interval, deleting generated files past their retention.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `UPLOAD_RETENTION_HOURS` | `24` | Age after which generated audio is deleted. `0` disables the sweep. |
+| `UPLOAD_CLEANUP_INTERVAL` | `3600` | Seconds between sweeps. |
+
+Only files named like a server-generated upload — 32 hex characters plus an extension, e.g. `c412e1194c7d4a5b8c2a342d5009190f.mp3` — are eligible. Files placed in `uploads/` by hand are never touched.
+
+**Request shapes**
+
+`TTS_API_STYLE=openai` — used by most local servers (Kokoro-FastAPI, openedai-speech):
+```
+POST {TTS_BASE_URL}/v1/audio/speech
+Authorization: Bearer {TTS_API_KEY}
+{"input": "<text>", "response_format": "mp3", "voice": "...", "model": "..."}
+```
+
+`TTS_API_STYLE=elevenlabs`:
+```
+POST {TTS_BASE_URL}/v1/text-to-speech/{voice}
+xi-api-key: {TTS_API_KEY}
+Accept: audio/mpeg
+{"text": "<text>", "model_id": "..."}
+```
+
+Both are expected to return raw audio bytes in the response body.

@@ -11,6 +11,7 @@ Designed to be controlled by AI agent. Simple Live2D frontend with UI pose, anim
 - Animation queue/schedule
 - Audio lip sync
 - Subtitles display
+- Text to speech relay (OpenAI / ElevenLabs compatible)
 - REST api for remote control the model
 
 ## NOTE
@@ -226,6 +227,31 @@ Example of <code>parameter_wrapper.json</code>
         }
     }
 }
+</pre>
+
+### 1.5 Text to speech (optional)
+
+The backend can relay text to a TTS server and play the result on the model in one call (<code>POST /api/speak</code>), so the caller never has to handle audio bytes. It speaks both the OpenAI style (<code>/v1/audio/speech</code>, used by most local servers such as Kokoro-FastAPI and openedai-speech) and the ElevenLabs style (<code>/v1/text-to-speech/{voice_id}</code>).
+
+Configure it with environment variables on the backend. **Do not put these in <code>frontend/settings.json</code>** — that file is served to the browser.
+
+<pre>
+export TTS_BASE_URL="http://localhost:8880"   # required to enable /api/speak
+export TTS_API_STYLE="openai"                 # openai | elevenlabs
+export TTS_API_KEY=""                         # optional; most local servers need none
+export TTS_VOICE="af_sky"                     # required for the elevenlabs style
+export TTS_MODEL="tts-1"                      # optional
+export TTS_FORMAT="mp3"                       # mp3 | wav | ogg
+export TTS_TIMEOUT="60"                       # seconds
+</pre>
+
+If <code>TTS_BASE_URL</code> is unset, <code>/api/speak</code> returns <code>503</code> and the rest of the API is unaffected. See <code>API_DOCUMENTATION.md</code> for the full parameter and error reference.
+
+Synthesized audio is written to <code>backend/uploads/</code> and swept automatically after 24 hours. Only files the server generated are eligible — anything you put there by hand stays.
+
+<pre>
+export UPLOAD_RETENTION_HOURS="24"            # 0 disables the sweep
+export UPLOAD_CLEANUP_INTERVAL="3600"         # seconds between sweeps
 </pre>
 
 ## 2. Run

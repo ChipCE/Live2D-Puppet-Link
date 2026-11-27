@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from fastapi import File, UploadFile, Query
 import uuid
 import time
+import base64
 
 app = FastAPI()
 
@@ -190,14 +191,16 @@ async def get_next_command(client_id: str = Query(..., description="Unique Clien
 @app.post("/api/upload")
 async def upload_audio(file: UploadFile = File(...)):
     """Upload an audio file and return its URL."""
-    file_path = os.path.join(UPLOAD_DIR, file.filename)
+    ext = os.path.splitext(file.filename)[1]
+    unique_filename = f"{uuid.uuid4().hex}{ext}"
+    file_path = os.path.join(UPLOAD_DIR, unique_filename)
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
     
     return {
         "status": "uploaded",
-        "filename": file.filename,
-        "url": f"/api/uploads/{file.filename}"
+        "filename": unique_filename,
+        "url": f"/api/uploads/{unique_filename}"
     }
 
 @app.post("/api/report")
@@ -215,6 +218,8 @@ class PlayRequest(BaseModel):
     scene: str
     loop: Optional[bool] = False
     audio_url: Optional[str] = None
+    audio_base64: Optional[str] = None
+    audio_format: Optional[str] = None
     msg: Optional[str] = None
     interrupt: Optional[bool] = True
     client_id: Optional[str] = None # Optional: if None, broadcast
@@ -223,6 +228,30 @@ class PlayRequest(BaseModel):
 async def play_scene(request: PlayRequest):
     """Play a pre-defined scene."""
     
+    # Process audio_base64 if provided
+    if request.audio_base64:
+        format_allowlist = {"mp3", "wav", "ogg"}
+        fmt = request.audio_format.lower() if request.audio_format else "mp3"
+        if fmt not in format_allowlist:
+            raise HTTPException(status_code=400, detail="Invalid audio_format. Allowed: mp3, wav, ogg")
+        
+        try:
+            audio_bytes = base64.b64decode(request.audio_base64)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid audio_base64 encoding")
+            
+        unique_filename = f"{uuid.uuid4().hex}.{fmt}"
+        file_path = os.path.join(UPLOAD_DIR, unique_filename)
+        
+        try:
+            with open(file_path, "wb") as f:
+                f.write(audio_bytes)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to save decoded audio file: {e}")
+            
+        # Override audio_url with the saved file URL
+        request.audio_url = f"/api/uploads/{unique_filename}"
+
     # Determine targets
     target_sessions = []
     if request.client_id:

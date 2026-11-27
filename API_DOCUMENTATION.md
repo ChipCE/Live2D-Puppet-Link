@@ -97,6 +97,8 @@ curl -X POST http://localhost:8000/api/applyProfile \
 | `scene` | `string` | **Yes** | The scene name to play. |
 | `loop` | `boolean` | No | If `true`, the scene loops indefinitely. Default `false`. |
 | `audio_url` | `string` | No | URL of audio to play with the scene. |
+| `audio_base64` | `string` | No | Base64-encoded audio bytes. If provided, the server decodes it and overrides `audio_url`. |
+| `audio_format` | `string` | No | Audio format extension (`mp3`, `wav`, `ogg`). Defaults to `mp3`. Used only if `audio_base64` is present. |
 | `msg` | `string` | No | Subtitle text to display. |
 | `interrupt` | `boolean` | No | If `true`, stops current action immediately. Default `true`. |
 | `client_id` | `string` | No | Target specific client. If omitted, broadcasts to all. |
@@ -120,6 +122,17 @@ curl -X POST http://localhost:8000/api/playScene \
     "audio_url": "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3",
     "msg": "Singing...",
     "interrupt": true
+  }'
+```
+
+**Example (With Base64 Audio):**
+```bash
+curl -X POST http://localhost:8000/api/playScene \
+  -H "Content-Type: application/json" \
+  -d '{
+    "scene": "scene1",
+    "audio_base64": "SUQzBAAAAAAA...",
+    "audio_format": "mp3"
   }'
 ```
 
@@ -291,7 +304,7 @@ curl -X DELETE "http://localhost:8000/api/scenes?name=scene1"
 ---
 
 ### 11. `POST /api/upload`
-Upload an audio file to the server.
+Upload an audio file to the server. The server will generate a unique filename (UUID) maintaining the original extension.
 
 **Request:**
 Multipart form-data with a `file` field.
@@ -300,8 +313,8 @@ Multipart form-data with a `file` field.
 ```json
 {
   "status": "uploaded",
-  "filename": "audio.mp3",
-  "url": "/api/uploads/audio.mp3"
+  "filename": "3196964a27534d0b9ec6c8e31a19f2a0.mp3",
+  "url": "/api/uploads/3196964a27534d0b9ec6c8e31a19f2a0.mp3"
 }
 ```
 

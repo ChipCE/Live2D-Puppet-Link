@@ -9,6 +9,42 @@ if (!clientId) {
 }
 console.log("Client ID:", clientId);
 
+// Wire the start overlay immediately so slow startup work does not block dismissal.
+const overlay = document.getElementById("start-overlay");
+const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+const audioContext = AudioContextCtor ? new AudioContextCtor() : null;
+
+async function dismissStartOverlay() {
+    if (!overlay || overlay.style.display === "none") return;
+
+    overlay.style.pointerEvents = "none";
+    overlay.style.display = "none";
+    console.log("Start overlay hidden");
+
+    if (audioContext && audioContext.state === "suspended") {
+        try {
+            await audioContext.resume();
+        } catch (e) {
+            console.warn("AudioContext resume failed:", e);
+        }
+    }
+}
+
+if (overlay) {
+    overlay.tabIndex = 0;
+    overlay.setAttribute("role", "button");
+    overlay.setAttribute("aria-label", "Start application");
+    overlay.addEventListener("pointerdown", dismissStartOverlay);
+    overlay.addEventListener("click", dismissStartOverlay);
+    overlay.addEventListener("touchend", dismissStartOverlay, { passive: true });
+    overlay.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            dismissStartOverlay();
+        }
+    });
+}
+
 (async function main() {
     // Load settings first to get model path
     try {
@@ -1361,19 +1397,11 @@ console.log("Client ID:", clientId);
         });
     }
 
-    // --- Audio & Overlay Init ---
-    const overlay = document.getElementById("start-overlay");
-    const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-
-    overlay.addEventListener("click", async () => {
-        await audioContext.resume();
-        overlay.style.display = "none";
-        console.log("AudioContext resumed and overlay hidden");
-    });
-
-    const analyser = audioContext.createAnalyser();
-    analyser.fftSize = 256;
-    const bufferLength = analyser.frequencyBinCount;
+    const analyser = audioContext ? audioContext.createAnalyser() : null;
+    if (analyser) {
+        analyser.fftSize = 256;
+    }
+    const bufferLength = analyser ? analyser.frequencyBinCount : 0;
     const dataArray = new Uint8Array(bufferLength);
 
     // --- Subtitles ---
@@ -1682,9 +1710,11 @@ console.log("Client ID:", clientId);
         // CORS policy might block this if not same origin, but we serve from same backend
         audio.crossOrigin = "anonymous";
 
-        const source = audioContext.createMediaElementSource(audio);
-        source.connect(analyser);
-        analyser.connect(audioContext.destination);
+        if (audioContext && analyser) {
+            const source = audioContext.createMediaElementSource(audio);
+            source.connect(analyser);
+            analyser.connect(audioContext.destination);
+        }
 
         audio.play().catch(e => console.error("Audio play failed:", e));
         audio.muted = isMuted;
@@ -1716,7 +1746,7 @@ console.log("Client ID:", clientId);
         }
 
         // 2. Lip Sync
-        if (isTalking) {
+        if (isTalking && analyser) {
             analyser.getByteFrequencyData(dataArray);
             let sum = 0;
             for (let i = 0; i < bufferLength; i++) {
